@@ -6,7 +6,12 @@ load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
-CHROMA_DB_DIR = BASE_DIR / "chroma_db"
+
+# Vector Store: PostgreSQL + pgvector
+DATABASE_URL = os.getenv("DATABASE_URL")
+PGVECTOR_COLLECTION_NAME = os.getenv(
+    "PGVECTOR_COLLECTION_NAME", "kawankerja_pp35_2021"
+)
 
 # API Keys Provider Eksternal
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")

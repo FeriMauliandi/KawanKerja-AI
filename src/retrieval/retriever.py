@@ -36,7 +36,6 @@ from langchain_core.documents import Document
 from langchain_core.documents.compressor import BaseDocumentCompressor
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.retrievers import BaseRetriever
-from langchain_chroma import Chroma
 from langchain_community.retrievers import BM25Retriever
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
@@ -44,9 +43,10 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.append(str(ROOT_DIR))
 
 from src.config import (
-    CHROMA_DB_DIR,
+    DATABASE_URL,
     OPENROUTER_API_KEY,
     OPENROUTER_BASE_URL,
+    PGVECTOR_COLLECTION_NAME,
     RERANKER_MODEL_NAME,
     RERANKER_TIMEOUT,
     RETRIEVAL_BM25_WEIGHT,
@@ -61,6 +61,7 @@ from src.config import (
     RETRIEVAL_RERANK_CANDIDATES,
 )
 from src.ingestion.embedder import get_embedding_model
+from src.retrieval.vector_store import get_vector_store, load_all_documents
 
 logger = logging.getLogger(__name__)
 
@@ -744,20 +745,20 @@ def get_advanced_retriever(
     search_type: str = "similarity",
     final_k: Optional[int] = None,
     fetch_k: Optional[int] = None,
-    persist_directory: Optional[str] = None,
-    collection_name: str = "langchain",
+    connection: Optional[str] = None,
+    collection_name: str = PGVECTOR_COLLECTION_NAME,
     enable_reranker: Optional[bool] = None,
     enable_query_expansion: Optional[bool] = None,
 ):
-    """Bangun retriever hybrid yang sesuai untuk korpus kecil.
+    """Bangun retriever hybrid berbasis PostgreSQL/pgvector.
 
     Args:
         llm: LLM opsional, hanya dipakai jika query expansion diaktifkan.
-        search_type: Tipe pencarian Chroma, default ``similarity``.
+        search_type: Tipe pencarian PGVector, default ``similarity``.
         final_k: Jumlah konteks akhir yang dikirim ke prompt.
         fetch_k: Jumlah kandidat per retriever sebelum fusion.
-        persist_directory: Lokasi ChromaDB.
-        collection_name: Nama koleksi ChromaDB.
+        connection: URL koneksi PostgreSQL (default dari DATABASE_URL).
+        collection_name: Nama koleksi pgvector.
         enable_reranker: None mengikuti RETRIEVAL_ENABLE_RERANKER. Default
             mati untuk korpus kecil; aktifkan jika korpus membesar.
         enable_query_expansion: Override konfigurasi query expansion.
@@ -768,30 +769,27 @@ def get_advanced_retriever(
         enable_reranker = RETRIEVAL_ENABLE_RERANKER
     if enable_query_expansion is None:
         enable_query_expansion = RETRIEVAL_ENABLE_QUERY_EXPANSION
-    if persist_directory is None:
-        persist_directory = str(CHROMA_DB_DIR)
+    conn_str = connection or DATABASE_URL
 
     logger.info(
-        "Menyiapkan retriever hybrid (fetch_k=%s, rerank=%s, final_k=%s).",
+        "Menyiapkan retriever hybrid pgvector (collection=%s, fetch_k=%s, rerank=%s, final_k=%s).",
+        collection_name,
         fetch_k,
         enable_reranker,
         final_k,
     )
 
     embeddings = get_embedding_model()
-    vector_store = Chroma(
+    vector_store = get_vector_store(
+        embedding_model=embeddings,
+        connection=conn_str,
         collection_name=collection_name,
-        persist_directory=persist_directory,
-        embedding_function=embeddings,
     )
 
-    db_data = vector_store.get()
-    raw_documents = db_data.get("documents") or []
-    metadatas = db_data.get("metadatas") or []
-    documents = [
-        Document(page_content=text, metadata=dict(metadata or {}))
-        for text, metadata in zip(raw_documents, metadatas)
-    ]
+    documents = load_all_documents(
+        connection=conn_str,
+        collection_name=collection_name,
+    )
     documents.sort(key=_document_page_sort_key)
     enrich_documents_with_pasal_context(documents)
 

@@ -13,7 +13,7 @@
 
 > **KawanKerja AI** adalah sistem Retrieval-Augmented Generation (RAG) cerdas yang dirancang untuk menjawab konsultasi hak dan kewajiban kerja karyawan dan HR di Indonesia berdasarkan rujukan hukum resmi **Peraturan Pemerintah (PP) No. 35 Tahun 2021** (PKWT, Alih Daya, Waktu Kerja & Lembur, serta Pemutusan Hubungan Kerja).
 
-Sistem ini ditenagai oleh model open-weights **GPT-OSS 20B** (`openai/gpt-oss-20b`, dapat diganti lewat `LLM_MODEL`) dengan akselerasi inferensi ultra-cepat menggunakan **Groq LPU**, arsitektur **Hybrid Retrieval (BM25 + ChromaDB) + Exact-Pasal Resolver + Reciprocal Rank Fusion (RRF)**, reranker neural opsional, dan pelacakan observabilitas end-to-end via **LangSmith**.
+Sistem ini ditenagai oleh model open-weights **GPT-OSS 20B** (`openai/gpt-oss-20b`, dapat diganti lewat `LLM_MODEL`) dengan akselerasi inferensi ultra-cepat menggunakan **Groq LPU**, arsitektur **Hybrid Retrieval (BM25 + PostgreSQL/pgvector) + Exact-Pasal Resolver + Reciprocal Rank Fusion (RRF)**, reranker neural opsional, dan pelacakan observabilitas end-to-end via **LangSmith**.
 
 ---
 
@@ -39,13 +39,13 @@ flowchart TD
         PDF["Dokumen Resmi: PP No. 35/2021"] --> Loader["PyPDFLoader (Ekstraksi Halaman & Metadata)"]
         Loader --> Splitter["RecursiveCharacterTextSplitter (chunk: 1000, overlap: 150)"]
         Splitter --> Embed["Gemini Embedding 1 (Google AI Studio)"]
-        Embed --> Chroma[("ChromaDB Vector Store")]
+        Embed --> PGVector[("PostgreSQL + pgvector (HNSW + GIN)")]
     end
 
     subgraph QUERY["2. Pipeline Advanced Retrieval & Generation"]
         UserQuery(["Pertanyaan Pengguna"]) --> Analyze["Analisis Query + Deteksi Pasal/Ayat"]
         Analyze --> BM25["Sparse Retriever (BM25, k=25)"]
-        Analyze --> Dense["Dense Retriever (ChromaDB, k=25)"]
+        Analyze --> Dense["Dense Retriever (pgvector, k=25)"]
         Analyze --> Exact["Exact-Pasal Resolver (scan 101 chunk)"]
         BM25 & Dense & Exact --> RRF["Reciprocal Rank Fusion + Deduplikasi"]
         RRF --> Rerank["Reranker Neural (opsional, default off)"]
@@ -65,7 +65,7 @@ flowchart TD
    - Memanfaatkan model **GPT-OSS 20B** (`openai/gpt-oss-20b`) yang di-host di infrastruktur Groq LPU untuk responsivitas instan. Nama model dapat diganti kapan saja melalui variabel `LLM_MODEL` tanpa mengubah kode.
 2. **Hybrid Retrieval (Sparse + Dense + Exact-Pasal)**:
    - **BM25 Retriever** menangkap kata kunci istilah hukum yang presisi (contoh: *"PKWT"*, *"UPMK"*, *"Pasal 40"*).
-   - **Dense ChromaDB Retriever** menangkap pemahaman makna semantik pertanyaan karyawan.
+   - **Dense PostgreSQL/pgvector Retriever** menangkap pemahaman makna semantik pertanyaan karyawan dengan index **HNSW** (`vector_cosine_ops`) dan metadata **JSONB** (index **GIN**).
    - **Exact-Pasal Resolver** memindai seluruh korpus (~101 chunk) untuk memastikan rujukan eksplisit seperti *"Pasal 26 ayat (1)"* tidak kalah oleh kemiripan semantik.
 3. **Reciprocal Rank Fusion (RRF) + Diversifikasi**:
    - Menggabungkan ranking BM25, dense, dan exact-pasal tanpa perlu menormalkan skor yang berbeda skala.
@@ -134,7 +134,7 @@ Korpus saat ini hanya **2 PDF, 101 chunk, dan 68 pasal unik**. Pada skala ini, m
 │   │   ├── chunker.py            # Text splitting & chunking logic
 │   │   └── embedder.py           # Gemini Embedding (Google AI Studio)
 │   ├── retrieval/
-│   │   ├── vector_store.py       # ChromaDB abstraction
+│   │   ├── vector_store.py       # PostgreSQL/pgvector abstraction & bulk loader
 │   │   └── retriever.py          # BM25 + dense + exact-pasal + RRF (+ reranker opsional)
 │   └── generation/
 │       ├── prompt.py             # Prompt engineering dengan legal guardrails
@@ -178,6 +178,8 @@ Buat file `.env` dan masukkan API Key:
 # Wajib
 GROQ_API_KEY=gsk_...
 GOOGLE_API_KEY=AIzaSy...
+DATABASE_URL=postgresql+psycopg://postgres:postgrespassword@localhost:5432/kawankerja_rag
+PGVECTOR_COLLECTION_NAME=kawankerja_pp35_2021
 
 # Opsional: reranker neural (default off pada korpus 101 chunk)
 OPENROUTER_API_KEY=sk-or-...
@@ -190,10 +192,16 @@ LANGSMITH_API_KEY=lsv2_...
 LANGSMITH_PROJECT=kawankerja-ai
 ```
 
-### 3. Eksekusi Data Ingestion
+### 3. Nyalakan PostgreSQL (`pgvector`) & Eksekusi Data Ingestion
 
 ```bash
+docker compose up -d
 python scripts/ingest.py
+```
+
+*(Opsional)* Setelah tabel terbentuk oleh `ingest.py`, tambahkan index HNSW untuk optimasi cosine similarity:
+```bash
+docker exec -i kawankerja-pgvector psql -U postgres -d kawankerja_rag < docker/02_indexes.sql
 ```
 
 ### 4. Menjalankan Aplikasi
@@ -308,18 +316,35 @@ Evaluasi empiris dilakukan menggunakan framework **RAGAS** terhadap variasi pert
 
 ## 🐳 Deployment Docker
 
+Nyalakan database PostgreSQL + `pgvector` menggunakan Docker Compose:
+
 ```bash
-docker build -t kawankerja-ai:latest .
-docker run -p 8000:8000 --env-file .env \
-  -v "$(pwd)/chroma_db:/app/chroma_db" \
-  kawankerja-ai:latest
+docker compose up -d
+python scripts/ingest.py
 ```
 
-Image tidak membangun ulang vector database saat build karena proses ingestion
-memerlukan API key dan kuota embedding. Jalankan `python scripts/ingest.py`
-di host lebih dulu (atau di dalam container sekali jalan) lalu mount folder
-`chroma_db` seperti contoh di atas. Tanpa volume tersebut, endpoint `/health`
-akan tetap hidup tetapi retrieval tidak menemukan dokumen.
+Lalu jalankan image API FastAPI (pastikan `DATABASE_URL` di `.env` mengarah ke host PostgreSQL yang dapat dijangkau dari container):
+
+```bash
+docker build -t kawankerja-ai:latest .
+docker run -p 8000:8000 --env-file .env kawankerja-ai:latest
+```
+
+Image tidak menjalankan ingestion saat build karena membutuhkan API key, kuota
+embedding, dan koneksi ke PostgreSQL. Jalankan `python scripts/ingest.py`
+setelah database siap.
+
+### Engineering Tradeoff: ChromaDB → PostgreSQL/pgvector
+Untuk korpus saat ini (2 PDF, ~101 chunk), ChromaDB lokal sebenarnya lebih ringan. Migrasi ke **PostgreSQL + `pgvector`** dilakukan agar arsitektur backend menjadi *stateless*, siap untuk deployment cloud/multi-instance, mendukung metadata filtering `JSONB` (GIN index), dan siap diskalakan saat korpus regulasi bertambah.
+
+### Hasil Evaluasi Retrieval (`scripts/eval_retrieval.py --no-rerank`)
+Diukur pada 16 pertanyaan hukum (101 chunk di `pgvector`):
+
+| Retriever | Hit@5 | MRR | Latency |
+| --- | ---: | ---: | ---: |
+| `dense-only (k=5)` | 1.000 | 0.885 | 0.41s |
+| `bm25-only (k=5)` | 0.938 | 0.703 | 0.00s |
+| **`hybrid RRF (no rerank)`** | **1.000** | **0.958** | **0.43s** |
 
 ---
 

@@ -35,7 +35,7 @@ def run_ingestion_pipeline(sources=None, reset_db: bool = True):
             print(f"Gagal memproses {source}: {e}")
             
     if all_chunks:
-        print(f"\nMenyiapkan model Gemini Embedding dan menyimpan {len(all_chunks)} chunks ke ChromaDB...")
+        print(f"\nMenyiapkan model Gemini Embedding dan menyimpan {len(all_chunks)} chunks ke PostgreSQL/pgvector...")
         embedder = get_embedding_model()
         get_vector_store(chunks=all_chunks, embedding_model=embedder, reset=reset_db)
         print("\nSelesai! Semua data regulasi PP 35/2021 berhasil diindeks dan siap digunakan untuk RAG.")

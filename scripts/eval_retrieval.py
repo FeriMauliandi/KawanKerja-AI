@@ -21,7 +21,6 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set
 
-from langchain_chroma import Chroma
 from langchain_community.retrievers import BM25Retriever
 from langchain_core.documents import Document
 
@@ -30,13 +29,14 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from src.config import (
-    CHROMA_DB_DIR,
     OPENROUTER_API_KEY,
+    PGVECTOR_COLLECTION_NAME,
     RETRIEVAL_FETCH_K,
     RETRIEVAL_FINAL_K,
     RETRIEVAL_RERANK_CANDIDATES,
 )
 from src.ingestion.embedder import get_embedding_model
+from src.retrieval.vector_store import get_vector_store, load_all_documents
 from src.retrieval.retriever import (
     LegalHybridRetriever,
     OpenRouterReranker,
@@ -117,17 +117,11 @@ RETRIEVAL_CASES = [
 
 def build_corpus():
     embeddings = get_embedding_model()
-    vector_store = Chroma(
-        persist_directory=str(CHROMA_DB_DIR),
-        embedding_function=embeddings,
+    vector_store = get_vector_store(
+        embedding_model=embeddings,
+        collection_name=PGVECTOR_COLLECTION_NAME,
     )
-    data = vector_store.get()
-    documents = [
-        Document(page_content=text, metadata=dict(metadata or {}))
-        for text, metadata in zip(
-            data.get("documents") or [], data.get("metadatas") or []
-        )
-    ]
+    documents = load_all_documents(collection_name=PGVECTOR_COLLECTION_NAME)
     def page_number(doc: Document) -> int:
         try:
             return int(doc.metadata.get("page") or 0)
