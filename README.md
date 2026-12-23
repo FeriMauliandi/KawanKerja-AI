@@ -343,8 +343,12 @@ Diukur pada 16 pertanyaan hukum (101 chunk di `pgvector`):
 | Retriever | Hit@5 | MRR | Latency |
 | --- | ---: | ---: | ---: |
 | `dense-only (k=5)` | 1.000 | 0.885 | 0.41s |
-| `bm25-only (k=5)` | 0.938 | 0.703 | 0.00s |
-| **`hybrid RRF (no rerank)`** | **1.000** | **0.958** | **0.43s** |
+| `bm25-only (rank_bm25)` | 0.938 | 0.703 | 0.00s |
+| `fts-only Postgres (k=5)` | 0.750 | 0.565 | 0.03s |
+| `hybrid SQL RRF (100% PG)` | 0.938 | 0.771 | 0.43s |
+| **`hybrid RRF + exact-pasal`** | **1.000** | **0.958** | **0.43s** |
+
+> **Temuan benchmark:** `PostgreSQL FTS` (`ts_rank_cd`) tidak memiliki pembobotan IDF seperti `BM25`, sehingga kata hukum umum (`pasal`, `pekerja`, `tahun`) menurunkan MRR. Karena itu pipeline produksi memakai **`LocalBM25Retriever` (`rank_bm25`)** tanpa `langchain-community`, sementara `PostgresFTSRetriever` dan `postgres_hybrid_rrf_search()` tetap tersedia di `src/retrieval/vector_store.py` untuk skenario korpus besar.
 
 ---
 

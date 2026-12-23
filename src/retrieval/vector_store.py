@@ -119,6 +119,133 @@ def load_all_documents(
     ]
 
 
+def postgres_fts_search(
+    tokens: List[str],
+    k: int = 25,
+    connection: Optional[str] = None,
+    collection_name: str = PGVECTOR_COLLECTION_NAME,
+) -> List[Document]:
+    """Pencarian keyword menggunakan PostgreSQL Full-Text Search (tsvector + GIN)."""
+    if not tokens:
+        return []
+    conn_str = connection or DATABASE_URL
+    if not conn_str:
+        raise ValueError("DATABASE_URL belum disetel di file .env!")
+
+    # Gabungkan token dengan OR ('|') agar recall tinggi seperti BM25.
+    tsquery_str = " | ".join(tokens)
+
+    with psycopg.connect(_normalize_psycopg_url(conn_str)) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT e.document, e.cmetadata,
+                       ts_rank_cd(
+                           to_tsvector('simple', coalesce(e.document, '')),
+                           to_tsquery('simple', %s)
+                       ) AS rank
+                FROM langchain_pg_embedding e
+                JOIN langchain_pg_collection c ON e.collection_id = c.uuid
+                WHERE c.name = %s
+                  AND to_tsvector('simple', coalesce(e.document, ''))
+                      @@ to_tsquery('simple', %s)
+                ORDER BY rank DESC
+                LIMIT %s
+                """,
+                (tsquery_str, collection_name, tsquery_str, k),
+            )
+            rows = cur.fetchall()
+
+    results: List[Document] = []
+    for text, meta, rank in rows:
+        metadata = dict(meta or {})
+        metadata["fts_score"] = round(float(rank), 6)
+        results.append(Document(page_content=text, metadata=metadata))
+    return results
+
+
+def postgres_hybrid_rrf_search(
+    query_embedding: List[float],
+    tokens: List[str],
+    fetch_k: int = 25,
+    final_k: int = 5,
+    rrf_k: int = 60,
+    dense_weight: float = 0.55,
+    fts_weight: float = 0.45,
+    connection: Optional[str] = None,
+    collection_name: str = PGVECTOR_COLLECTION_NAME,
+) -> List[Document]:
+    """Hybrid search (pgvector HNSW + Full-Text Search GIN) dengan RRF langsung di SQL."""
+    conn_str = connection or DATABASE_URL
+    if not conn_str:
+        raise ValueError("DATABASE_URL belum disetel di file .env!")
+
+    vector_literal = "[" + ",".join(f"{v:.8f}" for v in query_embedding) + "]"
+    tsquery_str = " | ".join(tokens) if tokens else ""
+
+    sql = """
+    WITH dense_ranked AS (
+        SELECT e.id,
+               ROW_NUMBER() OVER (
+                   ORDER BY (e.embedding::vector(768)) <=> %s::vector(768)
+               ) AS rank
+        FROM langchain_pg_embedding e
+        JOIN langchain_pg_collection c ON e.collection_id = c.uuid
+        WHERE c.name = %s
+        ORDER BY (e.embedding::vector(768)) <=> %s::vector(768)
+        LIMIT %s
+    ),
+    fts_ranked AS (
+        SELECT e.id,
+               ROW_NUMBER() OVER (
+                   ORDER BY ts_rank_cd(
+                       to_tsvector('simple', coalesce(e.document, '')),
+                       to_tsquery('simple', %s)
+                   ) DESC
+               ) AS rank
+        FROM langchain_pg_embedding e
+        JOIN langchain_pg_collection c ON e.collection_id = c.uuid
+        WHERE c.name = %s
+          AND %s <> ''
+          AND to_tsvector('simple', coalesce(e.document, ''))
+              @@ to_tsquery('simple', %s)
+        LIMIT %s
+    ),
+    fused AS (
+        SELECT COALESCE(d.id, f.id) AS id,
+               COALESCE(%s / (%s + d.rank), 0.0)
+               + COALESCE(%s / (%s + f.rank), 0.0) AS rrf_score
+        FROM dense_ranked d
+        FULL OUTER JOIN fts_ranked f ON d.id = f.id
+    )
+    SELECT e.document, e.cmetadata, fused.rrf_score
+    FROM fused
+    JOIN langchain_pg_embedding e ON e.id = fused.id
+    ORDER BY fused.rrf_score DESC
+    LIMIT %s
+    """
+
+    with psycopg.connect(_normalize_psycopg_url(conn_str)) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                sql,
+                (
+                    vector_literal, collection_name, vector_literal, fetch_k,
+                    tsquery_str, collection_name, tsquery_str, tsquery_str, fetch_k,
+                    dense_weight, rrf_k, fts_weight, rrf_k,
+                    final_k,
+                ),
+            )
+            rows = cur.fetchall()
+
+    results: List[Document] = []
+    for text, meta, score in rows:
+        metadata = dict(meta or {})
+        metadata["rrf_sql_score"] = round(float(score), 6)
+        results.append(Document(page_content=text, metadata=metadata))
+    return results
+
+
 # ==========================================
 # Blok testing
 # ==========================================

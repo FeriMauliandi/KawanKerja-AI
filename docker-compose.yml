@@ -20,5 +20,28 @@ services:
       timeout: 5s
       retries: 5
 
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kawankerja-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Di dalam Docker network, gunakan nama service `postgres`, bukan `localhost`
+      DATABASE_URL: postgresql+psycopg://postgres:postgrespassword@postgres:5432/kawankerja_rag
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
 volumes:
   pgvector_data:

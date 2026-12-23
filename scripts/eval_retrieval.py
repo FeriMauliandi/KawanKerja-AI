@@ -21,8 +21,9 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set
 
-from langchain_community.retrievers import BM25Retriever
+from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from langchain_core.documents import Document
+from langchain_core.retrievers import BaseRetriever
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -36,10 +37,16 @@ from src.config import (
     RETRIEVAL_RERANK_CANDIDATES,
 )
 from src.ingestion.embedder import get_embedding_model
-from src.retrieval.vector_store import get_vector_store, load_all_documents
+from src.retrieval.vector_store import (
+    get_vector_store,
+    load_all_documents,
+    postgres_hybrid_rrf_search,
+)
 from src.retrieval.retriever import (
     LegalHybridRetriever,
+    LocalBM25Retriever,
     OpenRouterReranker,
+    PostgresFTSRetriever,
     document_key,
     enrich_documents_with_pasal_context,
     extract_pasal_numbers,
@@ -140,25 +147,52 @@ def build_corpus():
     return vector_store, documents, references_by_key
 
 
-def build_bm25(documents: Sequence[Document], k: int) -> BM25Retriever:
-    bm25 = BM25Retriever.from_documents(
-        list(documents), preprocess_func=tokenize_indonesian
-    )
-    bm25.k = k
-    return bm25
+class PostgresHybridSQLRetriever(BaseRetriever):
+    """Hybrid search (pgvector HNSW + tsvector GIN + RRF) 100% di dalam SQL."""
+
+    embeddings: object
+    fetch_k: int = RETRIEVAL_FETCH_K
+    final_k: int = RETRIEVAL_FINAL_K
+    collection_name: str = PGVECTOR_COLLECTION_NAME
+
+    def _get_relevant_documents(
+        self,
+        query: str,
+        *,
+        run_manager: Optional[CallbackManagerForRetrieverRun] = None,
+    ) -> List[Document]:
+        vector = self.embeddings.embed_query(query)
+        tokens = tokenize_indonesian(query)
+        return postgres_hybrid_rrf_search(
+            query_embedding=vector,
+            tokens=tokens,
+            fetch_k=self.fetch_k,
+            final_k=self.final_k,
+            collection_name=self.collection_name,
+        )
 
 
 def build_retrievers(vector_store, documents, include_rerank: bool):
+    bm25_k5 = LocalBM25Retriever(documents=list(documents), k=RETRIEVAL_FINAL_K)
+    bm25_fetch = LocalBM25Retriever(documents=list(documents), k=RETRIEVAL_FETCH_K)
+    fts_k5 = PostgresFTSRetriever(k=RETRIEVAL_FINAL_K, collection_name=PGVECTOR_COLLECTION_NAME)
     retrievers = {
         "dense-only (k=5)": vector_store.as_retriever(
             search_type="similarity", search_kwargs={"k": RETRIEVAL_FINAL_K}
         ),
-        "bm25-only (k=5)": build_bm25(documents, k=RETRIEVAL_FINAL_K),
-        "hybrid RRF (no rerank)": LegalHybridRetriever(
+        "bm25-only (rank_bm25)": bm25_k5,
+        "fts-only Postgres (k=5)": fts_k5,
+        "hybrid SQL RRF (100% PG)": PostgresHybridSQLRetriever(
+            embeddings=vector_store.embeddings,
+            fetch_k=RETRIEVAL_FETCH_K,
+            final_k=RETRIEVAL_FINAL_K,
+            collection_name=PGVECTOR_COLLECTION_NAME,
+        ),
+        "hybrid RRF + exact-pasal": LegalHybridRetriever(
             dense_retriever=vector_store.as_retriever(
                 search_type="similarity", search_kwargs={"k": RETRIEVAL_FETCH_K}
             ),
-            bm25_retriever=build_bm25(documents, k=RETRIEVAL_FETCH_K),
+            bm25_retriever=bm25_fetch,
             reranker=None,
             all_docs=list(documents),
             final_k=RETRIEVAL_FINAL_K,
@@ -172,7 +206,7 @@ def build_retrievers(vector_store, documents, include_rerank: bool):
             dense_retriever=vector_store.as_retriever(
                 search_type="similarity", search_kwargs={"k": RETRIEVAL_FETCH_K}
             ),
-            bm25_retriever=build_bm25(documents, k=RETRIEVAL_FETCH_K),
+            bm25_retriever=bm25_fetch,
             reranker=OpenRouterReranker(top_n=RETRIEVAL_FINAL_K),
             all_docs=list(documents),
             final_k=RETRIEVAL_FINAL_K,

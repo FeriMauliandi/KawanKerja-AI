@@ -12,7 +12,7 @@ from langchain_core.runnables import (
     RunnableConfig,
 )
 from langchain_core.runnables.history import RunnableWithMessageHistory
-from langchain_core.chat_history import BaseChatMessageHistory, InMemoryChatMessageHistory
+from langchain_core.chat_history import BaseChatMessageHistory
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.messages import HumanMessage, AIMessage, BaseMessage
 from langchain_core.documents import Document
@@ -23,10 +23,15 @@ if root_dir not in sys.path:
     sys.path.append(root_dir)
 
 from src.config import (
+    DATABASE_URL,
     LLM_MODEL_NAME,
     LLM_TEMPERATURE,
     RETRIEVAL_FETCH_K,
     RETRIEVAL_FINAL_K,
+)
+from src.generation.chat_history import (
+    FallbackChatMessageHistory,
+    PostgresChatMessageHistory,
 )
 from src.retrieval.retriever import (
     build_citation_snippet,
@@ -199,14 +204,31 @@ def create_rag_chain(return_docs: bool = False, retriever=None, llm=None):
 
 
 # =========================================================================
-# LangChain Session Memory Helper (RunnableWithMessageHistory)
+# Session Memory Helper (PostgreSQL persistent chat history)
 # =========================================================================
-_session_store: Dict[str, InMemoryChatMessageHistory] = {}
+_session_store: Dict[str, BaseChatMessageHistory] = {}
 
-def get_session_history(session_id: str) -> BaseChatMessageHistory:
-    """Mengambil atau membuat riwayat percakapan untuk session_id tertentu."""
+
+def get_session_history(
+    session_id: str,
+    use_postgres: bool = True,
+) -> BaseChatMessageHistory:
+    """Mengambil atau membuat riwayat percakapan untuk session_id tertentu.
+
+    Secara default menyimpan ke PostgreSQL (`chat_messages`). Jika PostgreSQL
+    belum tersedia (mis. unit test offline), jatuh kembali ke memori lokal.
+    """
+    if use_postgres and DATABASE_URL:
+        try:
+            return PostgresChatMessageHistory(session_id=session_id)
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "PostgreSQL chat history tidak tersedia (%s); memakai memori lokal.",
+                exc,
+            )
+
     if session_id not in _session_store:
-        _session_store[session_id] = InMemoryChatMessageHistory()
+        _session_store[session_id] = FallbackChatMessageHistory()
     return _session_store[session_id]
 
 def create_conversational_rag_chain_with_history(chain=None):

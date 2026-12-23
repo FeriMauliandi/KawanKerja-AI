@@ -30,13 +30,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import requests
 from pydantic import Field
+from rank_bm25 import BM25Okapi
 
 from langchain_core.callbacks import CallbackManagerForRetrieverRun, Callbacks
 from langchain_core.documents import Document
 from langchain_core.documents.compressor import BaseDocumentCompressor
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.retrievers import BaseRetriever
-from langchain_community.retrievers import BM25Retriever
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -61,7 +61,11 @@ from src.config import (
     RETRIEVAL_RERANK_CANDIDATES,
 )
 from src.ingestion.embedder import get_embedding_model
-from src.retrieval.vector_store import get_vector_store, load_all_documents
+from src.retrieval.vector_store import (
+    get_vector_store,
+    load_all_documents,
+    postgres_fts_search,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -740,6 +744,67 @@ def _document_page_sort_key(document: Document) -> Tuple[str, int]:
     return str(document.metadata.get("source", "")), page
 
 
+# ---------------------------------------------------------------------------
+# Keyword Retrievers: Local BM25 (rank_bm25) & PostgreSQL FTS (tsvector + GIN)
+# ---------------------------------------------------------------------------
+class LocalBM25Retriever(BaseRetriever):
+    """BM25Okapi langsung via rank_bm25 (tanpa langchain-community).
+
+    Pada korpus regulasi kecil (~101 chunk), pembobotan IDF milik BM25
+    memberi MRR lebih tinggi dibanding ts_rank_cd PostgreSQL FTS.
+    """
+
+    documents: List[Document] = Field(default_factory=list)
+    k: int = Field(default=RETRIEVAL_FETCH_K)
+    _bm25: Optional[BM25Okapi] = None
+
+    def model_post_init(self, __context: Any) -> None:
+        if self.documents:
+            tokenized_corpus = [
+                tokenize_indonesian(doc.page_content) for doc in self.documents
+            ]
+            self._bm25 = BM25Okapi(tokenized_corpus)
+
+    def _get_relevant_documents(
+        self,
+        query: str,
+        *,
+        run_manager: Optional[CallbackManagerForRetrieverRun] = None,
+    ) -> List[Document]:
+        if not self._bm25 or not self.documents:
+            return []
+        query_tokens = tokenize_indonesian(query)
+        if not query_tokens:
+            return []
+        scores = self._bm25.get_scores(query_tokens)
+        top_indices = sorted(
+            range(len(scores)), key=lambda i: scores[i], reverse=True
+        )[: self.k]
+        return [self.documents[i] for i in top_indices]
+
+
+class PostgresFTSRetriever(BaseRetriever):
+    """Retriever keyword berbasis PostgreSQL tsvector + GIN index."""
+
+    k: int = Field(default=RETRIEVAL_FETCH_K)
+    connection: Optional[str] = Field(default=None)
+    collection_name: str = Field(default=PGVECTOR_COLLECTION_NAME)
+
+    def _get_relevant_documents(
+        self,
+        query: str,
+        *,
+        run_manager: Optional[CallbackManagerForRetrieverRun] = None,
+    ) -> List[Document]:
+        tokens = tokenize_indonesian(query)
+        return postgres_fts_search(
+            tokens=tokens,
+            k=self.k,
+            connection=self.connection,
+            collection_name=self.collection_name,
+        )
+
+
 def get_advanced_retriever(
     llm,
     search_type: str = "similarity",
@@ -801,13 +866,11 @@ def get_advanced_retriever(
         search_kwargs={"k": safe_fetch_k},
     )
 
-    bm25_retriever: Optional[BM25Retriever] = None
-    if documents:
-        bm25_retriever = BM25Retriever.from_documents(
-            documents,
-            preprocess_func=tokenize_indonesian,
-        )
-        bm25_retriever.k = safe_fetch_k
+    bm25_retriever = (
+        LocalBM25Retriever(documents=documents, k=safe_fetch_k)
+        if documents
+        else None
+    )
 
     reranker = (
         OpenRouterReranker(top_n=final_k) if enable_reranker else None
